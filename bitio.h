@@ -7,7 +7,7 @@
 
 /**
  * Записывает один бит в выходной файл
- * Вызывать flush_bits() в конце
+ * Вызывает flush_bits() в конце
  */
 void write_bit(FILE* out, unsigned char bit);
 
