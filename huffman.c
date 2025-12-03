@@ -2,14 +2,11 @@
 #include "heap.h"
 #include "bitio.h"
 
-static unsigned int total_bits_written = 0;
-
 Node* create_node(unsigned char symbol, unsigned long freq) {
-    Node* node = (Node*)calloc(1, sizeof(Node));
-    node->symbol = symbol;
-    node->freq = freq;
-    node->left = node->right = NULL;
-    return node;
+    Node* n = (Node*)calloc(1, sizeof(Node));
+    n->symbol = symbol;
+    n->freq = freq;
+    return n;
 }
 
 void free_tree(Node* root) {
@@ -17,19 +14,6 @@ void free_tree(Node* root) {
     free_tree(root->left);
     free_tree(root->right);
     free(root);
-}
-
-void generate_codes(Node* root, char* code, int depth, char** codes) {
-    if (!root) return;
-    if (!root->left && !root->right) {
-        code[depth] = '\0';
-        codes[root->symbol] = strdup(code);
-        return;
-    }
-    code[depth] = '0';
-    generate_codes(root->left, code, depth + 1, codes);
-    code[depth] = '1';
-    generate_codes(root->right, code, depth + 1, codes);
 }
 
 unsigned long* build_frequency_table(FILE* file) {
@@ -64,6 +48,23 @@ Node* build_huffman_tree(unsigned long* freq) {
     return build_tree_from_heap(heap);
 }
 
+void generate_codes(Node* root, char* code, int depth, char** codes) {
+    if (!root) return;
+    if (!root->left && !root->right) {
+        code[depth] = '\0';
+        codes[root->symbol] = strdup(code);
+        return;
+    }
+    if (root->left) {
+        code[depth] = '0';
+        generate_codes(root->left, code, depth + 1, codes);
+    }
+    if (root->right) {
+        code[depth] = '1';
+        generate_codes(root->right, code, depth + 1, codes);
+    }
+}
+
 void write_header(FILE* out, unsigned long* freq) {
     fwrite(freq, sizeof(unsigned long), MAX_SYMBOLS, out);
 }
@@ -74,31 +75,52 @@ void read_header(FILE* in, unsigned long* freq) {
 
 void encode_file(const char* input_filename, const char* output_filename) {
     FILE* in = fopen(input_filename, "rb");
-    if (!in) { perror("Cannot open input file"); exit(1); }
+    if (!in) { perror("Input file"); exit(1); }
 
     unsigned long* freq = build_frequency_table(in);
-    Node* root = build_huffman_tree(freq);
-    if (!root) {
+    unsigned long total = 0;
+    for (int i = 0; i < MAX_SYMBOLS; i++) total += freq[i];
+
+    // === ОБРАБОТКА ПУСТОГО ФАЙЛА ===
+    if (total == 0) {
+        FILE* out = fopen(output_filename, "wb");
+        if (!out) { perror("Output file"); exit(1); }
+        unsigned long empty[MAX_SYMBOLS] = {0};
+        fwrite(empty, sizeof(unsigned long), MAX_SYMBOLS, out);
+        fclose(out);
         fclose(in);
         free(freq);
+        printf("File is empty. Compressed file created.\n");
         return;
     }
 
+    Node* root = build_huffman_tree(freq);
     char** codes = (char**)calloc(MAX_SYMBOLS, sizeof(char*));
-    char code_buffer[MAX_SYMBOLS];
-    generate_codes(root, code_buffer, 0, codes);
+    char buf[MAX_SYMBOLS];
+    generate_codes(root, buf, 0, codes);
+
+    // === ГАРАНТИЯ КОДА "0" ДЛЯ ОДНОГО СИМВОЛА ===
+    int unique_count = 0;
+    unsigned char sym = 0;
+    for (int i = 0; i < MAX_SYMBOLS; i++) {
+        if (freq[i] > 0) {
+            unique_count++;
+            sym = (unsigned char)i;
+        }
+    }
+    if (unique_count == 1) {
+        free(codes[sym]);
+        codes[sym] = strdup("0");
+    }
 
     FILE* out = fopen(output_filename, "wb");
-    if (!out) { perror("Cannot open output file"); exit(1); }
     write_header(out, freq);
 
     int c;
-    total_bits_written = 0;
     while ((c = fgetc(in)) != EOF) {
         char* code = codes[(unsigned char)c];
         for (int i = 0; code[i]; i++) {
             write_bit(out, code[i] - '0');
-            total_bits_written++;
         }
     }
     flush_bits(out);
@@ -106,25 +128,21 @@ void encode_file(const char* input_filename, const char* output_filename) {
     fclose(in);
     fclose(out);
 
-    // Вывод статистики
-    long input_size = 0;
+    // Статистика
     in = fopen(input_filename, "rb");
     fseek(in, 0, SEEK_END);
-    input_size = ftell(in);
+    long in_size = ftell(in);
     fclose(in);
 
-    long output_size = 0;
     out = fopen(output_filename, "rb");
     fseek(out, 0, SEEK_END);
-    output_size = ftell(out);
+    long out_size = ftell(out);
     fclose(out);
 
-    double ratio = (double)output_size / (double)input_size;
-    printf("Input size: %ld bytes\n", input_size);
-    printf("Output size: %ld bytes\n", output_size);
-    printf("Compression ratio: %.3f\n", ratio);
+    printf("Input: %ld bytes\n", in_size);
+    printf("Output: %ld bytes\n", out_size);
+    printf("Ratio: %.3f\n", (double)out_size / (double)in_size);
 
-    // Очистка
     for (int i = 0; i < MAX_SYMBOLS; i++) free(codes[i]);
     free(codes);
     free_tree(root);
@@ -133,31 +151,66 @@ void encode_file(const char* input_filename, const char* output_filename) {
 
 void decode_file(const char* input_filename, const char* output_filename) {
     FILE* in = fopen(input_filename, "rb");
-    if (!in) { perror("Cannot open compressed file"); exit(1); }
+    if (!in) { perror("Compressed file"); exit(1); }
 
     unsigned long* freq = (unsigned long*)calloc(MAX_SYMBOLS, sizeof(unsigned long));
     read_header(in, freq);
 
-    Node* root = build_huffman_tree(freq);
-    if (!root) {
-        fclose(in);
+    unsigned long total = 0;
+    for (int i = 0; i < MAX_SYMBOLS; i++) total += freq[i];
+
+    // === ОБРАБОТКА ПУСТОГО ФАЙЛА ===
+    if (total == 0) {
+        FILE* out = fopen(output_filename, "wb");
+        if (!out) { perror("Output file"); exit(1); }
+        fclose(out);
         free(freq);
+        printf("Decoded empty file.\n");
+        fclose(in);
         return;
     }
 
-    FILE* out = fopen(output_filename, "wb");
-    if (!out) { perror("Cannot create decoded file"); exit(1); }
-
-    BitReader* br = create_bit_reader(in);
-    Node* current = root;
-    int bit;
-    while ((bit = read_bit(br)) != -1) {
-        current = (bit == 0) ? current->left : current->right;
-        if (!current->left && !current->right) {
-            fputc(current->symbol, out);
-            current = root;
+    Node* root = build_huffman_tree(freq);
+    // === Проверка для одного символа ===
+    int unique_count = 0;
+    unsigned char unique_symbol = 0;
+    for (int i = 0; i < MAX_SYMBOLS; i++) {
+        if (freq[i] > 0) {
+            unique_count++;
+            unique_symbol = (unsigned char)i;
         }
     }
+
+    if (unique_count == 1) {
+        // Специальный случай: только один символ
+        FILE* out = fopen(output_filename, "wb");
+        if (!out) { perror("Cannot create output file"); exit(1); }
+
+        // Записываем символ столько раз, сколько он встречался
+        for (unsigned long i = 0; i < freq[unique_symbol]; i++) {
+            fputc(unique_symbol, out);
+        }
+
+        fclose(out);
+        free(freq);
+        free_tree(root);
+        printf("Decoded a file with single symbol.\n");
+        return;
+    }
+    FILE* out = fopen(output_filename, "wb");
+    if (!out) { perror("Output file"); exit(1); }
+
+    BitReader* br = create_bit_reader(in);
+    Node* cur = root;
+    int bit;
+    while ((bit = read_bit(br)) != -1) {
+        cur = (bit == 0) ? cur->left : cur->right;
+        if (!cur->left && !cur->right) {
+            fputc(cur->symbol, out);
+            cur = root;
+        }
+    }
+
     fclose(out);
     destroy_bit_reader(br);
     fclose(in);
